@@ -794,70 +794,19 @@ static int batch_count_can_use(const samview_settings_t *conf)
     return 1;
 }
 
-static int batch_record_cg_candidate(const bam_batch_record_t *rec)
-{
-    const uint8_t *cigar = sam_bam_batch_record_cigar(rec);
-    uint32_t first;
-
-    if (rec->core.n_cigar == 0 || rec->core.tid < 0 || rec->core.pos < 0)
-        return 0;
-    first = le_to_u32(cigar);
-    return first == (((uint32_t)rec->core.l_qseq << BAM_CIGAR_SHIFT) |
-                     BAM_CSOFT_CLIP);
-}
-
-static int batch_record_query_len(const bam_batch_record_t *rec,
-                                  bam1_t *scratch, hts_pos_t *qlen_out)
-{
-    const uint8_t *cigar = sam_bam_batch_record_cigar(rec);
-    hts_pos_t cigar_qlen = 0, filter_qlen = 0;
-    int k;
-
-    if (batch_record_cg_candidate(rec)) {
-        if (!scratch || sam_bam_batch_record_to_bam1(rec, scratch) < 0)
-            return -1;
-        if (qlen_out) {
-            for (k = 0; k < scratch->core.n_cigar; k++) {
-                uint32_t c = bam_get_cigar(scratch)[k];
-                if ((bam_cigar_type(bam_cigar_op(c)) & 1) ||
-                    bam_cigar_op(c) == BAM_CHARD_CLIP)
-                    filter_qlen += bam_cigar_oplen(c);
-            }
-            *qlen_out = filter_qlen;
-        }
-        return 0;
-    }
-
-    for (k = 0; k < rec->core.n_cigar; k++) {
-        uint32_t c = le_to_u32(cigar + ((size_t)k << 2));
-        if (bam_cigar_type(bam_cigar_op(c)) & 1)
-            cigar_qlen += bam_cigar_oplen(c);
-        if (qlen_out && ((bam_cigar_type(bam_cigar_op(c)) & 1) ||
-                         bam_cigar_op(c) == BAM_CHARD_CLIP))
-            filter_qlen += bam_cigar_oplen(c);
-    }
-    if (rec->core.n_cigar > 0 && rec->core.l_qseq > 0 &&
-        !(rec->core.flag & BAM_FUNMAP) &&
-        cigar_qlen != rec->core.l_qseq)
-        return -1;
-    if (qlen_out)
-        *qlen_out = filter_qlen;
-    return 0;
-}
-
 static inline int batch_record_passes_count_filters(
         const bam_batch_record_t *rec, const samview_settings_t *conf,
         bam1_t *scratch, int *err)
 {
     if (conf->min_qlen > 0) {
         hts_pos_t qlen;
-        if (batch_record_query_len(rec, scratch, &qlen) < 0) {
+        if (sam_bam_batch_record_query_len(rec, scratch, 1, &qlen) < 0) {
             *err = 1;
             return 0;
         }
         if (qlen < conf->min_qlen)
             return 0;
-    } else if (batch_record_query_len(rec, scratch, NULL) < 0) {
+    } else if (sam_bam_batch_record_query_len(rec, scratch, 1, NULL) < 0) {
         *err = 1;
         return 0;
     }
