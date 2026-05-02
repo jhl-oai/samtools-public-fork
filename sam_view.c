@@ -40,6 +40,9 @@ DEALINGS IN THE SOFTWARE.  */
 #include "htslib/hfile.h"
 #include "htslib/thread_pool.h"
 #include "htslib/hts_expr.h"
+#ifdef HTS_BAM_BATCH_READER_CONSUMER
+#include "sam_internal.h"
+#endif
 #include "samtools.h"
 #include "sam_opts.h"
 #include "bam.h" // for bam_get_library and bam_remove_B
@@ -769,7 +772,81 @@ static inline int process_one_record(samview_settings_t *conf, bam1_t *b,
     return 0;
 }
 
+#ifdef HTS_BAM_BATCH_READER_CONSUMER
+static int batch_count_env_enabled(void)
+{
+    const char *env = getenv("HTS_BAM_BATCH_READER");
+    return env && *env && strcmp(env, "0") != 0;
+}
+
+static int batch_count_can_use(const samview_settings_t *conf)
+{
+    if (!batch_count_env_enabled() || !conf->is_count ||
+        !conf->in || conf->in->format.format != bam)
+        return 0;
+
+    if (conf->filter || conf->min_qlen > 0 ||
+        conf->multi_region || conf->bed || conf->subsam_frac > 0. ||
+        conf->rghash || conf->exclude_no_rg || conf->tag ||
+        conf->rnhash || conf->library || conf->sanitize || conf->un_out)
+        return 0;
+
+    return 1;
+}
+
+static inline int batch_record_passes_count_filters(
+        const bam_batch_record_t *rec, const samview_settings_t *conf)
+{
+    if (rec->core.qual < conf->min_mapQ)
+        return 0;
+    if ((rec->core.flag & conf->flag_on) != conf->flag_on)
+        return 0;
+    if (rec->core.flag & conf->flag_off)
+        return 0;
+    if (conf->flag_alloff &&
+        ((rec->core.flag & conf->flag_alloff) == conf->flag_alloff))
+        return 0;
+    if (conf->flag_anyon && ((rec->core.flag & conf->flag_anyon) == 0))
+        return 0;
+    return 1;
+}
+
+static int stream_view_batch_count(samview_settings_t *conf)
+{
+    bam_batch_t batch = {0};
+    int r, i;
+
+    if (!batch_count_can_use(conf))
+        return -2;
+
+    errno = 0;
+    while ((r = sam_bam_read_batch(conf->in, conf->header, &batch)) >= 0) {
+        conf->processed += batch.n_records;
+        for (i = 0; i < batch.n_records; i++) {
+            if (batch_record_passes_count_filters(&batch.records[i], conf))
+                conf->count++;
+        }
+        sam_bam_batch_destroy(&batch);
+    }
+    sam_bam_batch_destroy(&batch);
+
+    if (r == -1)
+        return 0;
+    if (r == -2)
+        print_error("view", "BAM batch reader failed for file \"%s\"", conf->fn_in);
+    else
+        print_error_errno("view", "error reading file \"%s\"", conf->fn_in);
+    return 1;
+}
+#endif
+
 static int stream_view(samview_settings_t *conf) {
+#ifdef HTS_BAM_BATCH_READER_CONSUMER
+    int batch_ret = stream_view_batch_count(conf);
+    if (batch_ret >= 0)
+        return batch_ret;
+#endif
+
     bam1_t *b = bam_init1();
     int write_error = 0, r, p = 0;
     if (!b) {
