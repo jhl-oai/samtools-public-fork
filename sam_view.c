@@ -779,6 +779,12 @@ static int batch_count_env_enabled(void)
     return env && *env && strcmp(env, "0") != 0;
 }
 
+static int batch_count_env_strict(void)
+{
+    const char *env = getenv("HTS_BAM_BATCH_READER_REQUIRE");
+    return env && *env && strcmp(env, "0") != 0;
+}
+
 static int batch_count_can_use(const samview_settings_t *conf)
 {
     if (!batch_count_env_enabled() || !conf->is_count ||
@@ -860,6 +866,8 @@ static int stream_view_batch_count(samview_settings_t *conf)
 
     if (r == -1)
         return 0;
+    if (r == -2 && conf->processed == 0 && !batch_count_env_strict())
+        return -2;
     if (r == -2)
         print_error("view", "BAM batch reader failed for file \"%s\"", conf->fn_in);
     else
