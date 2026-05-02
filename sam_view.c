@@ -785,7 +785,7 @@ static int batch_count_can_use(const samview_settings_t *conf)
         !conf->in || conf->in->format.format != bam)
         return 0;
 
-    if (conf->filter || conf->min_qlen > 0 ||
+    if (conf->filter || conf->remove_B ||
         conf->multi_region || conf->bed || conf->subsam_frac > 0. ||
         conf->rghash || conf->exclude_no_rg || conf->tag ||
         conf->rnhash || conf->library || conf->sanitize || conf->un_out)
@@ -794,9 +794,73 @@ static int batch_count_can_use(const samview_settings_t *conf)
     return 1;
 }
 
-static inline int batch_record_passes_count_filters(
-        const bam_batch_record_t *rec, const samview_settings_t *conf)
+static int batch_record_cg_candidate(const bam_batch_record_t *rec)
 {
+    const uint8_t *cigar = sam_bam_batch_record_cigar(rec);
+    uint32_t first;
+
+    if (rec->core.n_cigar == 0 || rec->core.tid < 0 || rec->core.pos < 0)
+        return 0;
+    first = le_to_u32(cigar);
+    return first == (((uint32_t)rec->core.l_qseq << BAM_CIGAR_SHIFT) |
+                     BAM_CSOFT_CLIP);
+}
+
+static int batch_record_query_len(const bam_batch_record_t *rec,
+                                  bam1_t *scratch, hts_pos_t *qlen_out)
+{
+    const uint8_t *cigar = sam_bam_batch_record_cigar(rec);
+    hts_pos_t cigar_qlen = 0, filter_qlen = 0;
+    int k;
+
+    if (batch_record_cg_candidate(rec)) {
+        if (!scratch || sam_bam_batch_record_to_bam1(rec, scratch) < 0)
+            return -1;
+        if (qlen_out) {
+            for (k = 0; k < scratch->core.n_cigar; k++) {
+                uint32_t c = bam_get_cigar(scratch)[k];
+                if ((bam_cigar_type(bam_cigar_op(c)) & 1) ||
+                    bam_cigar_op(c) == BAM_CHARD_CLIP)
+                    filter_qlen += bam_cigar_oplen(c);
+            }
+            *qlen_out = filter_qlen;
+        }
+        return 0;
+    }
+
+    for (k = 0; k < rec->core.n_cigar; k++) {
+        uint32_t c = le_to_u32(cigar + ((size_t)k << 2));
+        if (bam_cigar_type(bam_cigar_op(c)) & 1)
+            cigar_qlen += bam_cigar_oplen(c);
+        if (qlen_out && ((bam_cigar_type(bam_cigar_op(c)) & 1) ||
+                         bam_cigar_op(c) == BAM_CHARD_CLIP))
+            filter_qlen += bam_cigar_oplen(c);
+    }
+    if (rec->core.n_cigar > 0 && rec->core.l_qseq > 0 &&
+        !(rec->core.flag & BAM_FUNMAP) &&
+        cigar_qlen != rec->core.l_qseq)
+        return -1;
+    if (qlen_out)
+        *qlen_out = filter_qlen;
+    return 0;
+}
+
+static inline int batch_record_passes_count_filters(
+        const bam_batch_record_t *rec, const samview_settings_t *conf,
+        bam1_t *scratch, int *err)
+{
+    if (conf->min_qlen > 0) {
+        hts_pos_t qlen;
+        if (batch_record_query_len(rec, scratch, &qlen) < 0) {
+            *err = 1;
+            return 0;
+        }
+        if (qlen < conf->min_qlen)
+            return 0;
+    } else if (batch_record_query_len(rec, scratch, NULL) < 0) {
+        *err = 1;
+        return 0;
+    }
     if (rec->core.qual < conf->min_mapQ)
         return 0;
     if ((rec->core.flag & conf->flag_on) != conf->flag_on)
@@ -814,21 +878,36 @@ static inline int batch_record_passes_count_filters(
 static int stream_view_batch_count(samview_settings_t *conf)
 {
     bam_batch_t batch = {0};
-    int r, i;
+    bam1_t *scratch = NULL;
+    int r, i, err = 0;
 
     if (!batch_count_can_use(conf))
         return -2;
+    scratch = bam_init1();
+    if (!scratch) {
+        print_error_errno("view", "could not allocate bam record");
+        return 1;
+    }
 
     errno = 0;
-    while ((r = sam_bam_read_batch(conf->in, conf->header, &batch)) >= 0) {
+    while (!err && (r = sam_bam_read_batch(conf->in, conf->header, &batch)) >= 0) {
         conf->processed += batch.n_records;
         for (i = 0; i < batch.n_records; i++) {
-            if (batch_record_passes_count_filters(&batch.records[i], conf))
+            if (batch_record_passes_count_filters(&batch.records[i], conf,
+                                                  scratch, &err))
                 conf->count++;
+            if (err)
+                break;
         }
         sam_bam_batch_destroy(&batch);
     }
     sam_bam_batch_destroy(&batch);
+    bam_destroy1(scratch);
+
+    if (err) {
+        print_error("view", "error reading file \"%s\"", conf->fn_in);
+        return 1;
+    }
 
     if (r == -1)
         return 0;
