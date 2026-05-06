@@ -66,5 +66,9 @@ hts_reglist_t *bed_reglist(void *reg_hash, int filter, int *count_regs);
 int bed_overlap(const void *_h, const char *chr, hts_pos_t beg, hts_pos_t end);
 void *bed_hash_regions(void *reg_hash, char **regs, int first, int last, int *op);
 void bed_unify(void *_h);
+int bed_is_empty(const void *_h);
+int bed_non_overlapping(const void *_h);
+int bed_has_special_ref_names(const void *_h);
+int bed_refs_all_known(const void *_h, hts_name2id_f getid, void *hdr);
 
 #endif

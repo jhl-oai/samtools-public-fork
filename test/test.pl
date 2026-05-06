@@ -1973,6 +1973,60 @@ sub test_view
 
     my $out = "$$opts{tmp}/view";
 
+    my $cg_bam = "$$opts{tmp}/view.cg_long_cigar.bam";
+    my $bad_tid_bam = "$$opts{tmp}/view.invalid_tid.bam";
+    my $bad_mtid_bam = "$$opts{tmp}/view.invalid_mtid.bam";
+    my $bad_aux_bam = "$$opts{tmp}/view.invalid_aux.bam";
+    my $valid_then_bad_tid_bam = "$$opts{tmp}/view.valid_then_invalid_tid.bam";
+    my $cg_expected = "$$opts{tmp}/view.cg_long_cigar.expected.sam";
+    my $cg_header = "\@HD\tVN:1.6\tSO:coordinate\n\@SQ\tSN:chr1\tLN:100\n";
+    my $cg_seq = pack("C*", 0x12, 0x48, 0x10); # ACGTA
+    my $cg_qual = pack("C*", (40) x 5);
+    my $make_raw_view_record = sub {
+        my ($qname, $tid, $mtid, $cigars, $aux) = @_;
+        my $raw_qname = "$qname\0";
+        my $tid_u = $tid < 0 ? 0xffffffff : $tid;
+        my $mtid_u = $mtid < 0 ? 0xffffffff : $mtid;
+        my $data = $raw_qname . pack("V*", @$cigars) .
+                   $cg_seq . $cg_qual . ($aux // "");
+        my $core = pack("V8", $tid_u, 10,
+                        (4681 << 16) | (60 << 8) | length($raw_qname),
+                        scalar(@$cigars), 5, $mtid_u, 0xffffffff, 0);
+        return $core . $data;
+    };
+    my $write_raw_view_bam = sub {
+        my ($path, @bodies) = @_;
+        open(my $fh, "| $$opts{bgzip} -c > $path")
+            || die "Couldn't open pipe to bgzip $!";
+        binmode($fh);
+        print $fh "BAM\1";
+        print $fh pack("V", length($cg_header)), $cg_header;
+        print $fh pack("V", 1), pack("V", 5), "chr1\0", pack("V", 100);
+        for my $body (@bodies) {
+            print $fh pack("V", length($body)), $body;
+        }
+        close($fh) || die "Error running bgzip -c > $path : $!\n";
+    };
+
+    my $cg_aux = "CGBI" . pack("V3", 2, 32, 48); # CG:B:I,2M,3M
+    my $cg_body = $make_raw_view_record->("cg1", 0, -1, [84, 83], $cg_aux);
+    my $valid_body = $make_raw_view_record->("ok1", 0, -1, [80], "");
+    my $bad_tid_body = $make_raw_view_record->("bad1", 1, -1, [80], "");
+    my $bad_mtid_body = $make_raw_view_record->("badm", 0, 1, [80], "");
+    my $bad_aux_body = $make_raw_view_record->("baux", 0, -1, [80], "NMi");
+
+    $write_raw_view_bam->($cg_bam, $cg_body);
+    $write_raw_view_bam->($bad_tid_bam, $bad_tid_body);
+    $write_raw_view_bam->($bad_mtid_bam, $bad_mtid_body);
+    $write_raw_view_bam->($bad_aux_bam, $bad_aux_body);
+    $write_raw_view_bam->($valid_then_bad_tid_bam, $valid_body, $bad_tid_body);
+
+    open(my $cg_exp_fh, '>', $cg_expected)
+        || die "Couldn't open $cg_expected: $!\n";
+    print $cg_exp_fh $cg_header;
+    print $cg_exp_fh "cg1\t0\tchr1\t11\t60\t2M3M\t*\t0\t0\tACGTA\tIIIII\n";
+    close($cg_exp_fh) || die "Error writing $cg_expected: $!\n";
+
     # SAM -> BAM -> SAM
     my $bam_with_ur_out = sprintf("%s.test%03d.bam", $out, $test);
     run_view_test($opts,
@@ -1995,6 +2049,190 @@ sub test_view
                   args => ['-h', $uncomp_bam, '--no-PG'],
                   out => sprintf("%s.test%03d.sam", $out, $test),
                   compare => $sam_with_ur);
+    $test++;
+
+    my $flag_edit_sam = sprintf("%s.test%03d.flags.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM flag edit",
+                  args => ['-h', '--add-flags', 'QCFAIL',
+                           '--remove-flags', 'PROPER_PAIR',
+                           $sam_with_ur, '--no-PG'],
+                  out => $flag_edit_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM uncompressed flag edit",
+                  args => ['-@', '2', '-u', '--add-flags', 'QCFAIL',
+                           '--remove-flags', 'PROPER_PAIR',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $flag_edit_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed raw flag edit",
+                  args => ['-@', '2', '-b', '--add-flags', 'QCFAIL',
+                           '--remove-flags', 'PROPER_PAIR',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $flag_edit_sam);
+    $test++;
+    my $tag_strip_sam = sprintf("%s.test%03d.tags.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM aux removal",
+                  args => ['-h', '-x', 'fa', $sam_with_ur, '--no-PG'],
+                  out => $tag_strip_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM uncompressed raw aux removal",
+                  args => ['-@', '2', '-u', '-x', 'fa',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $tag_strip_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed indexed aux removal",
+                  args => ['-@', '2', '-b', '-x', 'fa',
+                           $bam_with_ur_out, '--no-PG', '--write-index'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $tag_strip_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed indexed copy",
+                  args => ['-@', '2', '-b', $bam_with_ur_out,
+                           '--no-PG', '--write-index'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_bam => $bam_with_ur_out);
+    $test++;
+
+    my $mapq_selected_sam = sprintf("%s.test%03d.u-selected.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM MAPQ split selected",
+                  args => ['-h', '-q', '30', $sam_with_ur, '--no-PG'],
+                  out => $mapq_selected_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed indexed MAPQ filter",
+                  args => ['-@', '2', '-b', '-q', '30',
+                           $bam_with_ur_out, '--no-PG', '--write-index'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $mapq_selected_sam);
+    $test++;
+    my $mapq_rejected_sam = sprintf("%s.test%03d.u-rejected.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM MAPQ split rejected",
+                  args => ['-h', '-e', 'mapq < 30', $sam_with_ur, '--no-PG'],
+                  out => $mapq_rejected_sam);
+    $test++;
+    my $planned_expr = '(mapq >= 30 && !(flag & 4))';
+    my $planned_expr_sam = sprintf("%s.test%03d.planned-expr.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM planned expression expected",
+                  args => ['-h', '-e', $planned_expr, $sam_with_ur, '--no-PG'],
+                  out => $planned_expr_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM uncompressed planned expression",
+                  args => ['-@', '2', '-u', '-e', $planned_expr,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.planned-expr.bam", $out, $test),
+                  compare_sam => $planned_expr_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed planned expression",
+                  args => ['-@', '2', '-b', '-e', $planned_expr,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.planned-expr.bam", $out, $test),
+                  compare_sam => $planned_expr_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM to SAM planned expression",
+                  args => ['-@', '2', '-h', '-O', 'SAM', '-e',
+                           $planned_expr, $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.planned-expr.sam", $out, $test),
+                  compare => $planned_expr_sam);
+    $test++;
+    my $mapq_rejected_bam = sprintf("%s.test%03d.u-rejected.bam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: threaded BAM output-unselected split",
+                  args => ['-@', '2', '-b', '-q', '30', '-U',
+                           $mapq_rejected_bam, $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.u-selected.bam", $out, $test),
+                  compare_sam => $mapq_selected_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM output-unselected rejected",
+                  args => ['-h', $mapq_rejected_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.u-rejected.sam", $out, $test),
+                  compare => $mapq_rejected_sam);
+    $test++;
+
+    run_view_test($opts,
+                  msg => "$test: BAM CG long-CIGAR -> SAM",
+                  args => ['-h', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.sam", $out, $test),
+                  compare => $cg_expected);
+    $test++;
+    my $cg_normal_bam = sprintf("%s.test%03d.cg-normal.bam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: normalized CG expected SAM -> BAM",
+                  args => ['-b', $cg_expected, '--no-PG'],
+                  out => $cg_normal_bam,
+                  compare_sam => $cg_expected);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM CG long-CIGAR raw copy",
+                  args => ['-b', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.bam", $out, $test),
+                  compare_bam => $cg_bam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM CG long-CIGAR filtered output",
+                  args => ['-@', '2', '-b', '-q', '30', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.bam", $out, $test),
+                  compare_bam => $cg_normal_bam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM CG long-CIGAR count",
+                  args => ['-c', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.count", $out, $test),
+                  compare_count => 1);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM CG long-CIGAR min-qlen pass",
+                  args => ['-c', '-m', '5', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.count", $out, $test),
+                  compare_count => 1);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM CG long-CIGAR min-qlen reject",
+                  args => ['-c', '-m', '6', $cg_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.cg.count", $out, $test),
+                  compare_count => 0);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM malformed aux tag filter fallback",
+                  args => ['-c', '-d', 'NM:0', $bad_aux_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.bad-aux.count", $out, $test),
+                  redirect => 1,
+                  compare_count => 0);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM invalid TID count fails",
+                  args => ['-c', $bad_tid_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.bad.count", $out, $test),
+                  expect_fail => 1);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM invalid MTID filter fails",
+                  args => ['-@', '2', '-b', '-q', '30', $bad_mtid_bam,
+                           '--no-PG'],
+                  out => sprintf("%s.test%03d.bad.bam", $out, $test),
+                  expect_fail => 1);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM valid-prefix invalid TID copy fails",
+                  args => ['-b', $valid_then_bad_tid_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.bad.bam", $out, $test),
+                  expect_fail => 1);
     $test++;
 
     # SAM -> fast compressed BAM -> SAM
@@ -2114,6 +2352,20 @@ sub test_view
                   compare => $sam_with_ur);
     $test++;
     run_view_test($opts,
+                  msg => "$test: BAM from stdin -> compressed BAM",
+                  args => ['-@', '2', '-b', '-', '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  stdin => $bam_with_ur_out,
+                  compare_bam => $bam_with_ur_out);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM from stdin -> uncompressed BAM",
+                  args => ['-@', '2', '-u', '-', '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  stdin => $bam_with_ur_out,
+                  compare_bam => $bam_with_ur_out);
+    $test++;
+    run_view_test($opts,
                   msg => "$test: CRAM from stdin -> SAM",
                   args => ['-h', '-', '--no-PG'],
                   out => sprintf("%s.test%03d.sam", $out, $test),
@@ -2181,6 +2433,11 @@ sub test_view
     open($f, '>', $fobc) || die "Couldn't open $fobc : $!\n";
     print $f "ACGT\nAATTCCGG\n" || die "Error writing to $fobc : $!\n";
     close($f) || die "Error writing to $fobc : $!\n";
+
+    my $fonm = "$$opts{tmp}/view.001.fonm";
+    open($f, '>', $fonm) || die "Couldn't open $fonm : $!\n";
+    print $f "13\n" || die "Error writing to $fonm : $!\n";
+    close($f) || die "Error writing to $fonm : $!\n";
 
     # Read names file for -N test
     my $forn = "$$opts{tmp}/view.001.forn";
@@ -2271,7 +2528,8 @@ sub test_view
         ['expr_mq50',  { min_map_qual => 50  },  ['-e', 'mapq >= 50' ], 0],
         ['expr_mq99',  { min_map_qual => 99  },  ['-e', 'mapq >= 99' ], 0],
         ['expr_mq100', { min_map_qual => 100 },  ['-e', 'mapq >= 100'], 0],
-        # TODO: add library to filter expression?  It needs to go via RG.
+        ['expr_lib2', { libraries => { 'Library 2' => 1 }},
+        ['-e', 'library == "Library 2"'], 0],
         # TODO: add cigar.qbase and cigar.rbase counts for consumes
         #  N bases of query and ref?  Not the same as qlen/rlen as
         #  indels don't count the same.
@@ -2320,6 +2578,63 @@ sub test_view
         }
     }
 
+    my $tag_nm_sam = "$$opts{tmp}/view.001.threaded-tag-nm.sam";
+    filter_sam($sam_with_ur, $tag_nm_sam,
+               { tag => 'NM', tag_values => { 13 => 1 }});
+    run_view_test($opts,
+                  msg => "$test: threaded BAM uncompressed numeric tag filter",
+                  args => ['-@', '2', '-u', '-d', 'NM:13',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.tag-nm.bam", $out, $test),
+                  compare_sam => $tag_nm_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed numeric tag filter",
+                  args => ['-@', '2', '-b', '-D', "NM:${fonm}",
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.tag-nm.bam", $out, $test),
+                  compare_sam => $tag_nm_sam);
+    $test++;
+
+    my $flag_unmapped_sam = "$$opts{tmp}/view.001.threaded-flag-unmapped.sam";
+    filter_sam($sam_with_ur, $flag_unmapped_sam, { flags_required => 4 });
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed sparse expression filter",
+                  args => ['-@', '2', '-b', '-e', 'flag & 4',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.expr-unmapped.bam", $out, $test),
+                  compare_sam => $flag_unmapped_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: threaded BAM compressed pure flag filter",
+                  args => ['-@', '2', '-b', '-f', '4',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.flag-unmapped.bam", $out, $test),
+                  compare_sam => $flag_unmapped_sam);
+    $test++;
+
+    run_view_test($opts,
+                  msg => "$test: threaded BAM to SAM numeric tag filter",
+                  args => ['-@', '2', '-h', '-O', 'SAM', '-d', 'NM:13',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.tag-nm.sam", $out, $test),
+                  compare => $tag_nm_sam);
+    $test++;
+
+    my $tag_bc_sam = "$$opts{tmp}/view.001.threaded-tag-bc.sam";
+    filter_sam($sam_with_ur, $tag_bc_sam,
+               { tag => 'BC', tag_values => { ACGT => 1,
+                                               AATTCCGG => 1 },
+                 flags_rejected => 4, min_map_qual => 1 });
+    run_view_test($opts,
+                  msg => "$test: threaded BAM string tag-file filter",
+                  args => ['-@', '2', '-u', '-D', "BC:${fobc}",
+                           '-F', 'UNMAP', '-q', '1', '-e', '[BC]',
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.tag-bc.bam", $out, $test),
+                  compare_sam => $tag_bc_sam);
+    $test++;
+
     # Region query tests
     my $sam_no_ur2 = "$$opts{path}/dat/view.002.sam";
     my $sam_with_ur2 = "$$opts{tmp}/view.002.sam";
@@ -2342,18 +2657,198 @@ sub test_view
     my @region_sams   = ($sam_with_ur2, $sam_with_ur);
     my @region_inputs = ([BAM  => [$bam_with_ur_out2, $bam_with_ur_out]],
                          [CRAM => [$cram_with_ur_out2, $cram_with_ur_out]]);
+    my $bed1 = "$$opts{path}/dat/view.001.01.bed";
+    my $bed2 = "$$opts{path}/dat/view.001.02.bed";
+    my $bed3 = "$$opts{path}/dat/view.002.01.bed";
+    my $bed4 = "$$opts{path}/dat/view.002.02.bed";
+    my $bed5 = "$$opts{path}/dat/view.001.03.bed"; # unsorted
+    my $bed_overlap = "$$opts{tmp}/view.001.overlap.bed";
+    my $bed_messy = "$$opts{tmp}/view.001.messy.bed";
+    my $bed_special = "$$opts{tmp}/view.001.special.bed";
+    my $bed_empty = "$$opts{tmp}/view.001.empty.bed";
+    my $bed1reg = [['ref1', 11, 24], ['ref1', 45, 45], ['ref2', 17, 17]];
+    my $bed_messy_reg = [['ref1', 9, 38], ['ref2', 12, 12],
+                         ['ref2', 17, 17]];
+
+    open($f, '>', $bed_overlap) || die "Couldn't open $bed_overlap : $!\n";
+    print $f "ref1\t10\t20\nref1\t15\t24\n"
+        || die "Error writing to $bed_overlap : $!\n";
+    close($f) || die "Error writing to $bed_overlap : $!\n";
+    open($f, '>', $bed_messy) || die "Couldn't open $bed_messy : $!\n";
+    print $f "ref1\t24\t30\nref1\t8\t12\nref1\t10\t18\n",
+             "ref1\t18\t24\nref1\t10\t18\nref1\t30\t38\n",
+             "ref2\t11\t12\nref2\t16\t17\n"
+        || die "Error writing to $bed_messy : $!\n";
+    close($f) || die "Error writing to $bed_messy : $!\n";
+    open($f, '>', $bed_special) || die "Couldn't open $bed_special : $!\n";
+    print $f "*\t0\t1\n.\t0\t1\n"
+        || die "Error writing to $bed_special : $!\n";
+    close($f) || die "Error writing to $bed_special : $!\n";
+    open($f, '>', $bed_empty) || die "Couldn't open $bed_empty : $!\n";
+    print $f "# empty BED used to test auto-index fallback\n"
+        || die "Error writing to $bed_empty : $!\n";
+    close($f) || die "Error writing to $bed_empty : $!\n";
+
+    my $bed1_count_sam = "$$opts{tmp}/view.bed1.no-index-count.sam";
+    filter_sam($sam_with_ur, $bed1_count_sam, { region => $bed1reg });
+    my $bed_messy_sam = "$$opts{tmp}/view.bed-messy.sam";
+    filter_sam($sam_with_ur, $bed_messy_sam, { region => $bed_messy_reg });
+    my $bed_messy_filter_sam = "$$opts{tmp}/view.bed-messy-filter.sam";
+    filter_sam($sam_with_ur, $bed_messy_filter_sam,
+               { region => $bed_messy_reg, min_map_qual => 20,
+                 flags_rejected => 4 });
+    my $bed_special_sam = "$$opts{tmp}/view.bed-special.sam";
+    filter_sam($sam_with_ur, $bed_special_sam, { no_body => 1 });
+    my $bed_empty_sam = "$$opts{tmp}/view.bed-empty.sam";
+    filter_sam($sam_with_ur, $bed_empty_sam, { no_body => 1 });
+    run_view_test($opts,
+                  msg => "$test: Count -L without BAM index falls back to stream",
+                  args => ['-c', '-L', $bed1, $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.count", $out, $test),
+                  redirect => 1,
+                  compare_count => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: BAM -L without index falls back to stream",
+                  args => ['-@', '2', '-b', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.no-index-l.bam", $out, $test),
+                  compare_sam => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: messy BAM -L without index falls back to stream",
+                  args => ['-@', '2', '-b', '-L', $bed_messy,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.no-index-l-messy.bam", $out, $test),
+                  compare_sam => $bed_messy_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: uncompressed BAM -L without index falls back to stream",
+                  args => ['-@', '2', '-u', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.no-index-l.bam", $out, $test),
+                  compare_sam => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: explicit -M -L without index fails",
+                  args => ['-@', '2', '-b', '-M', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.no-index-l-m.bam", $out, $test),
+                  expect_fail => 1);
+    $test++;
+
     # Add indicies
     cmd("'$$opts{bin}/samtools' index '$bam_with_ur_out'");
     cmd("'$$opts{bin}/samtools' index '$cram_with_ur_out'");
     cmd("'$$opts{bin}/samtools' index '$bam_with_ur_out2'");
     cmd("'$$opts{bin}/samtools' index '$cram_with_ur_out2'");
 
-    my $bed1 = "$$opts{path}/dat/view.001.01.bed";
-    my $bed2 = "$$opts{path}/dat/view.001.02.bed";
-    my $bed3 = "$$opts{path}/dat/view.002.01.bed";
-    my $bed4 = "$$opts{path}/dat/view.002.02.bed";
-    my $bed5 = "$$opts{path}/dat/view.001.03.bed"; # unsorted
-    my $bed1reg = [['ref1', 11, 24], ['ref1', 45, 45], ['ref2', 17, 17]];
+    my $bed_overlap_sam = "$$opts{tmp}/view.bed-overlap.sam";
+    filter_sam($sam_with_ur, $bed_overlap_sam,
+               { region => [['ref1', 11, 24]] });
+    run_view_test($opts,
+                  msg => "$test: indexed BAM -L compressed output",
+                  args => ['-@', '2', '-b', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l.bam", $out, $test),
+                  compare_sam => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM messy -L compressed output",
+                  args => ['-@', '2', '-b', '-L', $bed_messy,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-messy.bam", $out, $test),
+                  compare_sam => $bed_messy_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM -L uncompressed output",
+                  args => ['-@', '2', '-u', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l.bam", $out, $test),
+                  compare_sam => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM messy -L uncompressed output",
+                  args => ['-@', '2', '-u', '-L', $bed_messy,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-messy.bam", $out, $test),
+                  compare_sam => $bed_messy_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM -L SAM output",
+                  args => ['-@', '2', '-h', '-O', 'SAM', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l.sam", $out, $test),
+                  compare => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM -L explicit -M output",
+                  args => ['-@', '2', '-b', '-M', '-L', $bed1,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-m.bam", $out, $test),
+                  compare_sam => $bed1_count_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM messy -L explicit -M output",
+                  args => ['-@', '2', '-b', '-M', '-L', $bed_messy,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-messy-m.bam", $out, $test),
+                  compare_sam => $bed_messy_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM overlapping -L output",
+                  args => ['-@', '2', '-b', '-L', $bed_overlap,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.overlap-l.bam", $out, $test),
+                  compare_sam => $bed_overlap_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM special-reference -L output",
+                  args => ['-@', '2', '-b', '-L', $bed_special,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.special-l.bam", $out, $test),
+                  compare_sam => $bed_special_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM special-reference count -L output",
+                  args => ['-c', '-L', $bed_special,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.special-l.count", $out, $test),
+                  redirect => 1,
+                  compare_count => $bed_special_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM empty -L output",
+                  args => ['-@', '2', '-b', '-L', $bed_empty,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.empty-l.bam", $out, $test),
+                  compare_sam => $bed_empty_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM empty count -L output",
+                  args => ['-c', '-L', $bed_empty,
+                           $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.empty-l.count", $out, $test),
+                  redirect => 1,
+                  compare_count => $bed_empty_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM messy -L min-MQ/flag filter",
+                  args => ['-@', '2', '-b', '-q', '20', '-F', '4',
+                           '-L', $bed_messy, $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-messy-filter.bam",
+                                 $out, $test),
+                  compare_sam => $bed_messy_filter_sam);
+    $test++;
+    run_view_test($opts,
+                  msg => "$test: indexed BAM messy -L expression filter",
+                  args => ['-@', '2', '-b', '-e',
+                           'mapq >= 20 && !(flag & 4)',
+                           '-L', $bed_messy, $bam_with_ur_out, '--no-PG'],
+                  out => sprintf("%s.test%03d.indexed-l-messy-expr.bam",
+                                 $out, $test),
+                  compare_sam => $bed_messy_filter_sam);
+    $test++;
 
     my @region_tests = (
         ['1bp_reg1', 0, { region => [['Z']]}, [], ['Z']],
@@ -2560,6 +3055,43 @@ sub test_view
                   compare => $b_op_expected);
     $test++;
 
+    my $b_op_bam = sprintf("%s.test%03d.bam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM CIGAR B-operator source -> BAM",
+                  args => ['-b', $b_op_sam, '--no-PG'],
+                  out => $b_op_bam);
+    $test++;
+
+    run_view_test($opts,
+                  msg => "$test: threaded BAM CIGAR B-operator removal to BAM",
+                  args => ['-@', '2', '-b', '-B', $b_op_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $b_op_expected);
+    $test++;
+
+    my $sanitize_sam = "$$opts{path}/fixmate/sanitize.sam";
+    my $sanitize_expected = sprintf("%s.test%03d.sanitize.sam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM sanitize expected",
+                  args => ['-h', '--sanitize', 'all', $sanitize_sam, '--no-PG'],
+                  out => $sanitize_expected);
+    $test++;
+
+    my $sanitize_bam = sprintf("%s.test%03d.bam", $out, $test);
+    run_view_test($opts,
+                  msg => "$test: SAM sanitize source -> BAM",
+                  args => ['-b', $sanitize_sam, '--no-PG'],
+                  out => $sanitize_bam);
+    $test++;
+
+    run_view_test($opts,
+                  msg => "$test: threaded BAM sanitize to BAM",
+                  args => ['-@', '2', '-b', '--sanitize', 'all',
+                           $sanitize_bam, '--no-PG'],
+                  out => sprintf("%s.test%03d.bam", $out, $test),
+                  compare_sam => $sanitize_expected);
+    $test++;
+
     # Threads
     # big SAM -> BAM
     my $big_bam = sprintf("%s.test%03d.bam", $out, $test);
@@ -2732,6 +3264,23 @@ sub test_view
 
     $test++;
 
+    my $dup_bam = sprintf("%s.test%03d.bam", $out, $test);
+    run_view_test($opts,
+                    msg=> "$test: Dup source SAM -> BAM",
+                    args => ['-b', '--no-PG', $dup_sam],
+                    out => $dup_bam);
+
+    $test++;
+
+    run_view_test($opts,
+                    msg=> "$test: threaded BAM unmap dup flagged reads to BAM",
+                    args => ['-@', '2', '-b', '-F', 'DUP', '-p',
+                             '--no-PG', $dup_bam],
+                    out => sprintf("%s.test%03d.bam", $out, $test),
+                    compare_sam => $unmapped_expected);
+
+    $test++;
+
     run_view_test($opts,
                     msg=> "$test: Unmap dup flagged reads.",
                     args => ['-c', '-F', 'DUP', '-p', '--no-PG', $dup_sam],
@@ -2742,7 +3291,11 @@ sub test_view
     # retrieve reads from a region including their mates
     my $count_output;
     my $bam = 'test/dat/view.fetch-pairs.bam';
+    my $fetch_pairs_sam_gz = sprintf("%s.fetch-pairs.sam.gz", $out);
+    my $fetch_pairs_expected = 'test/dat/view.fetch-pairs.expected.sam';
     cmd("$$opts{bin}/samtools index $bam");
+    cmd("$$opts{bin}/samtools view -h --no-PG $bam | $$opts{bgzip} -c > $fetch_pairs_sam_gz");
+    cmd("$$opts{bin}/samtools index $fetch_pairs_sam_gz");
 
     $test++;
     $count_output = sprintf("%s.fetch-pairs.test%03d.counts.json", $out, $test);
@@ -2751,8 +3304,70 @@ sub test_view
             args => ['--no-PG', '--save-counts', $count_output,
                      '--fetch-pairs',$bam,'6:25515943-25515943','6:25020026-25020026','6:25515822-25515822'],
             out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
-            compare_sam => 'test/dat/view.fetch-pairs.expected.sam',
+            compare_sam => $fetch_pairs_expected,
             check_save_counts => [$count_output, 28, 28]);
+
+    my $make_fetch_pairs_flag_expected = sub {
+        my ($expected, $op) = @_;
+        open(my $in_fh, '<', $fetch_pairs_expected)
+            || die "Couldn't open $fetch_pairs_expected: $!\n";
+        open(my $out_fh, '>', $expected)
+            || die "Couldn't open $expected: $!\n";
+        while (my $line = <$in_fh>) {
+            if ($line =~ /^@/) {
+                print $out_fh $line;
+                next;
+            }
+            chomp $line;
+            my @fields = split(/\t/, $line, -1);
+            if ($op eq 'add') {
+                $fields[1] |= 1024;
+            } else {
+                $fields[1] &= ~1024;
+            }
+            print $out_fh join("\t", @fields), "\n";
+        }
+        close($in_fh) || die "Error reading $fetch_pairs_expected: $!\n";
+        close($out_fh) || die "Error writing $expected: $!\n";
+    };
+
+    $test++;
+    my $fetch_pairs_add_dup_expected =
+        sprintf("%s.fetch-pairs.test%03d.add-dup.expected.sam", $out, $test);
+    $make_fetch_pairs_flag_expected->($fetch_pairs_add_dup_expected, 'add');
+    run_view_test($opts,
+            msg => "$test: fetch pairs add DUP flag",
+            args => ['--no-PG', '-b', '--add-flags', 'DUP',
+                     '--fetch-pairs',$bam,'6:25515943-25515943','6:25020026-25020026','6:25515822-25515822'],
+            out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
+            compare_sam => $fetch_pairs_add_dup_expected);
+
+    $test++;
+    run_view_test($opts,
+            msg => "$test: SAM.gz fetch pairs add DUP flag",
+            args => ['--no-PG', '-b', '--add-flags', 'DUP',
+                     '--fetch-pairs',$fetch_pairs_sam_gz,'6:25515943-25515943','6:25020026-25020026','6:25515822-25515822'],
+            out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
+            compare_sam => $fetch_pairs_add_dup_expected);
+
+    $test++;
+    my $fetch_pairs_remove_dup_expected =
+        sprintf("%s.fetch-pairs.test%03d.remove-dup.expected.sam", $out, $test);
+    $make_fetch_pairs_flag_expected->($fetch_pairs_remove_dup_expected, 'remove');
+    run_view_test($opts,
+            msg => "$test: fetch pairs remove DUP flag",
+            args => ['--no-PG', '-b', '--remove-flags', 'DUP',
+                     '--fetch-pairs',$bam,'6:25515943-25515943','6:25020026-25020026','6:25515822-25515822'],
+            out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
+            compare_sam => $fetch_pairs_remove_dup_expected);
+
+    $test++;
+    run_view_test($opts,
+            msg => "$test: SAM.gz fetch pairs remove DUP flag",
+            args => ['--no-PG', '-b', '--remove-flags', 'DUP',
+                     '--fetch-pairs',$fetch_pairs_sam_gz,'6:25515943-25515943','6:25020026-25020026','6:25515822-25515822'],
+            out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
+            compare_sam => $fetch_pairs_remove_dup_expected);
 
     $test++;
     $count_output = sprintf("%s.fetch-pairs.test%03d.counts.json", $out, $test);
@@ -2773,6 +3388,25 @@ sub test_view
             out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
             compare_sam => 'test/dat/view.fetch-pairs.filter1.expected.sam',
             check_save_counts => [$count_output, 31, 28]);
+
+    $test++;
+    $count_output = sprintf("%s.fetch-pairs.test%03d.counts.json", $out, $test);
+    my $fetch_pairs_rejected = sprintf("%s.fetch-pairs.test%03d.rejected.bam", $out, $test);
+    run_view_test($opts,
+            msg => "$test: fetch pairs output-unselected",
+            args => ['--no-PG', '--save-counts', $count_output, '-b',
+                     '--fetch-pairs','--exclude-flags','DUP','-U',
+                     $fetch_pairs_rejected, $bam,'6:25515857-25515857'],
+            out => sprintf("%s.fetch-pairs.test%03d.bam", $out, $test),
+            compare_sam => 'test/dat/view.fetch-pairs.filter1.expected.sam',
+            check_save_counts => [$count_output, 31, 28]);
+
+    $test++;
+    run_view_test($opts,
+            msg => "$test: fetch pairs output-unselected rejected count",
+            args => ['-c', $fetch_pairs_rejected],
+            out => sprintf("%s.fetch-pairs.test%03d.rejected.count", $out, $test),
+            compare_count => 3);
 }
 
 sub gen_head_output
@@ -2905,6 +3539,87 @@ sub test_large_positions
              cmd => "$$opts{bin}/samtools depth $$opts{path}/large_pos/longref.sam");
     test_cmd($opts, out => 'large_pos/depth_bed.expected.out',
              cmd => "$$opts{bin}/samtools depth -b $$opts{path}/large_pos/test.bed $$opts{path}/large_pos/longref.sam");
+    my $depth_bam = "$$opts{path}/dat/test_input_1_a.bam";
+    my $depth_noidx_bam = "$$opts{tmp}/depth.noidx.bam";
+    my $depth_noidx_bam2 = "$$opts{tmp}/depth.noidx2.bam";
+    my $depth_cram = "$$opts{path}/dat/test_input_1_a.cram";
+    my $depth_crai = "$$opts{tmp}/depth.test_input_1_a.crai";
+    my $depth_messy_bed = "$$opts{tmp}/depth.messy.bed";
+    my $depth_empty_bed = "$$opts{tmp}/depth.empty.bed";
+    my $depth_special_bed = "$$opts{tmp}/depth.special.bed";
+    my $depth_missing_ref_bed = "$$opts{tmp}/depth.missing-ref.bed";
+    my $dfh;
+
+    cmd("cp $depth_bam $depth_noidx_bam");
+    cmd("cp $depth_bam $depth_noidx_bam2");
+    open($dfh, '>', $depth_messy_bed)
+        || die "Couldn't open $depth_messy_bed : $!\n";
+    print $dfh "ref1\t24\t30\nref1\t8\t12\nref1\t10\t18\n",
+               "ref1\t18\t24\nref1\t10\t18\nref1\t30\t38\n",
+               "ref2\t11\t12\nref2\t16\t17\n"
+        || die "Error writing to $depth_messy_bed : $!\n";
+    close($dfh) || die "Error writing to $depth_messy_bed : $!\n";
+    open($dfh, '>', $depth_empty_bed)
+        || die "Couldn't open $depth_empty_bed : $!\n";
+    print $dfh "# empty BED used to test depth auto-index fallback\n"
+        || die "Error writing to $depth_empty_bed : $!\n";
+    close($dfh) || die "Error writing to $depth_empty_bed : $!\n";
+    open($dfh, '>', $depth_special_bed)
+        || die "Couldn't open $depth_special_bed : $!\n";
+    print $dfh "*\t0\t1\n.\t0\t1\nref1\t8\t12\n"
+        || die "Error writing to $depth_special_bed : $!\n";
+    close($dfh) || die "Error writing to $depth_special_bed : $!\n";
+    open($dfh, '>', $depth_missing_ref_bed)
+        || die "Couldn't open $depth_missing_ref_bed : $!\n";
+    print $dfh "missing_ref\t0\t10\nref1\t8\t12\n"
+        || die "Error writing to $depth_missing_ref_bed : $!\n";
+    close($dfh) || die "Error writing to $depth_missing_ref_bed : $!\n";
+
+    my @depth_cases = (
+        [ 'messy-default', '', $depth_messy_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'messy-filters', '-Q 20 -q 10', $depth_messy_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'messy-all-pos', '-a', $depth_messy_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'messy-all-refs', '-aa', $depth_messy_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'empty-bed', '', $depth_empty_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'special-bed', '', $depth_special_bed, $depth_noidx_bam, $depth_bam ],
+        [ 'multi-input', '', $depth_messy_bed,
+          "$depth_noidx_bam $depth_noidx_bam2", "$depth_bam $depth_bam" ],
+    );
+    for my $dc (@depth_cases) {
+        my ($name, $args, $bed, $stream_input, $indexed_input) = @$dc;
+        my $expected = "$$opts{tmp}/depth.$name.expected";
+        my $actual = "$$opts{tmp}/depth.$name.actual";
+        cmd("$$opts{bin}/samtools depth $args -b $bed $stream_input > $expected");
+        cmd("$$opts{bin}/samtools depth $args -b $bed $indexed_input > $actual");
+        test_cmd($opts, out => 'dat/empty.expected',
+                 cmd => "$$opts{diff} $expected $actual");
+    }
+
+    open($dfh, '>', "$$opts{tmp}/depth.empty-bed-header.expected")
+        || die "Couldn't open $$opts{tmp}/depth.empty-bed-header.expected : $!\n";
+    print $dfh "#CHROM\tPOS\t$depth_bam\n"
+        || die "Error writing to $$opts{tmp}/depth.empty-bed-header.expected : $!\n";
+    close($dfh) || die "Error writing to $$opts{tmp}/depth.empty-bed-header.expected : $!\n";
+    cmd("$$opts{bin}/samtools depth -H -b $depth_empty_bed $depth_bam > $$opts{tmp}/depth.empty-bed-header.actual");
+    test_cmd($opts, out => 'dat/empty.expected',
+             cmd => "$$opts{diff} $$opts{tmp}/depth.empty-bed-header.expected $$opts{tmp}/depth.empty-bed-header.actual");
+
+    cmd("$$opts{bin}/samtools depth -b $depth_messy_bed $depth_noidx_bam | awk '\$1==\"ref1\" && \$2>=1 && \$2<=30' > $$opts{tmp}/depth.r.expected");
+    cmd("$$opts{bin}/samtools depth -r ref1:1-30 -b $depth_messy_bed $depth_bam > $$opts{tmp}/depth.r.actual");
+    test_cmd($opts, out => 'dat/empty.expected',
+             cmd => "$$opts{diff} $$opts{tmp}/depth.r.expected $$opts{tmp}/depth.r.actual");
+
+    cmd("$$opts{bin}/samtools depth -b $depth_missing_ref_bed $depth_noidx_bam > $$opts{tmp}/depth.missing-ref.expected");
+    test_cmd($opts, out => 'dat/empty.expected', err => 'dat/empty.expected',
+             cmd => "$$opts{bin}/samtools depth -b $depth_missing_ref_bed $depth_bam > $$opts{tmp}/depth.missing-ref.actual");
+    test_cmd($opts, out => 'dat/empty.expected',
+             cmd => "$$opts{diff} $$opts{tmp}/depth.missing-ref.expected $$opts{tmp}/depth.missing-ref.actual");
+
+    cmd("$$opts{bin}/samtools index $depth_cram $depth_crai");
+    cmd("$$opts{bin}/samtools depth -b $depth_messy_bed $depth_cram > $$opts{tmp}/depth.cram.expected");
+    cmd("$$opts{bin}/samtools depth -X -b $depth_messy_bed $depth_cram $depth_crai > $$opts{tmp}/depth.cram.actual");
+    test_cmd($opts, out => 'dat/empty.expected',
+             cmd => "$$opts{diff} $$opts{tmp}/depth.cram.expected $$opts{tmp}/depth.cram.actual");
 
     # tview
     test_cmd($opts, out => 'large_pos/tview.expected.out',
@@ -3496,6 +4211,16 @@ sub test_merge
     system("$$opts{bin}/samtools index $$opts{tmp}/merge.bed.1.bam") == 0 or die "failed to index merge.bed.1.bam: $?";
     system("$$opts{bin}/samtools index $$opts{tmp}/merge.bed.2.bam") == 0 or die "failed to index merge.bed.2.bam: $?";
     test_cmd($opts, out=>'merge/merge.bed.expected.sam', cmd => "$$opts{bin}/samtools merge${threads} --no-PG -O SAM -L $$opts{path}/merge/merge.bed - $$opts{tmp}/merge.bed.1.bam $$opts{tmp}/merge.bed.2.bam");
+    my $merge_messy_bed = "$$opts{tmp}/merge.messy.bed";
+    open(my $merge_bed_fh, '>', $merge_messy_bed)
+        || die "Couldn't open $merge_messy_bed: $!\n";
+    print $merge_bed_fh "ref1\t32\t40\nref1\t1\t4\n",
+                        "ref1\t39\t45\nref1\t20\t24\n",
+                        "ref1\t24\t26\nref1\t20\t24\n",
+                        "ref3\t0\t1\n"
+        || die "Error writing to $merge_messy_bed: $!\n";
+    close($merge_bed_fh) || die "Error writing to $merge_messy_bed: $!\n";
+    test_cmd($opts, out=>'merge/merge.bed.expected.sam', cmd => "$$opts{bin}/samtools merge${threads} --no-PG -O SAM -L $merge_messy_bed - $$opts{tmp}/merge.bed.1.bam $$opts{tmp}/merge.bed.2.bam");
 
     # -r (RG from filename) option with no initial RG header
     test_cmd($opts, out=>'merge/rg_from_r_mode.expected.sam', cmd => "$$opts{bin}/samtools merge${threads} --no-PG -r -O SAM - $$opts{path}/merge/test_no_pg_rg_co.sam");

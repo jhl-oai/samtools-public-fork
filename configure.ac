@@ -80,6 +80,17 @@ need to configure --with-htslib=DIR to locate the appropriate HTSlib.
 FAILED.  You must supply an HTSlib in order to build samtools successfully.])
 fi
 
+if test "$ax_cv_htslib_which" != source; then
+  AC_MSG_ERROR([HTSlib source tree required
+
+This experimental BAM batch-reader build uses HTSlib internal APIs from
+sam_internal.h.  Configure samtools with --with-htslib=DIR pointing to an
+unpacked HTSlib source tree so samtools can be linked with that tree's static
+libhts.a.  Installed HTSlib builds do not expose these internal symbols.
+
+FAILED.  You must supply an HTSlib source tree for this build.])
+fi
+
 if test "$ax_cv_htslib_which" = source; then
   Hsource=
   Hinstall='#'
