@@ -52,6 +52,7 @@ DEALINGS IN THE SOFTWARE.  */
 #include "sam_opts.h"
 #include "samtools.h"
 #include "bedidx.h"
+#include "region_plan.h"
 #include "bam.h"
 
 //#define DEBUG_MINHASH
@@ -1283,14 +1284,16 @@ int bam_merge_core2(SamOrder sam_order, char* sort_tag, const char *out, const c
     hts_pos_t beg, end;
 
     if (fn_bed) {
+        samtools_region_plan_t region_plan;
         hreg = bed_read(fn_bed);
         if (!hreg) {
             fprintf(stderr, "[%s] Could not read BED file: \"%s\"\n", __func__, fn_bed);
             goto fail;
         }
-        bed_unify(hreg);
-        lreg = bed_reglist(hreg, ALL, &nreg);
-        if (!lreg || !nreg) {
+        samtools_region_plan_init(&region_plan, hreg, ALL,
+                                  REGION_PLAN_MERGE_QUERY);
+        if (samtools_region_plan_build_reglist(&region_plan, &lreg, &nreg) < 0
+            || !nreg) {
             fprintf(stderr, "[%s] Null or empty region list\n", __func__);
             goto fail;
         }

@@ -221,7 +221,99 @@ void bed_unify(void *reg_hash) {
         }
 
         p->n = ++new_n;
+        free(p->idx);
+        p->idx = NULL;
+        p->max_idx = 0;
+        (void) bed_index_core(p);
     }
+}
+
+int bed_is_empty(const void *_h)
+{
+    const reghash_t *h = (const reghash_t *)_h;
+    khint_t k;
+
+    if (!h)
+        return 1;
+
+    for (k = kh_begin(h); k < kh_end(h); k++) {
+        const bed_reglist_t *p;
+
+        if (!kh_exist(h, k))
+            continue;
+        p = &kh_val(h, k);
+        if (p->n > 0)
+            return 0;
+    }
+
+    return 1;
+}
+
+int bed_non_overlapping(const void *_h)
+{
+    const reghash_t *h = (const reghash_t *)_h;
+    khint_t k;
+
+    if (!h)
+        return 0;
+
+    for (k = kh_begin(h); k < kh_end(h); k++) {
+        const bed_reglist_t *p;
+        int i;
+
+        if (!kh_exist(h, k))
+            continue;
+        p = &kh_val(h, k);
+        for (i = 1; i < p->n; i++)
+            if (p->a[i - 1].end > p->a[i].beg)
+                return 0;
+    }
+
+    return 1;
+}
+
+int bed_has_special_ref_names(const void *_h)
+{
+    const reghash_t *h = (const reghash_t *)_h;
+    khint_t k;
+
+    if (!h)
+        return 0;
+
+    for (k = kh_begin(h); k < kh_end(h); k++) {
+        const char *ref;
+
+        if (!kh_exist(h, k))
+            continue;
+        ref = kh_key(h, k);
+        if (strcmp(ref, "*") == 0 || strcmp(ref, ".") == 0)
+            return 1;
+    }
+
+    return 0;
+}
+
+int bed_refs_all_known(const void *_h, hts_name2id_f getid, void *hdr)
+{
+    const reghash_t *h = (const reghash_t *)_h;
+    khint_t k;
+
+    if (!h)
+        return 1;
+    if (!getid)
+        return 0;
+
+    for (k = kh_begin(h); k < kh_end(h); k++) {
+        const char *ref;
+
+        if (!kh_exist(h, k))
+            continue;
+        ref = kh_key(h, k);
+        if (getid(hdr, ref) < 0)
+            return 0;
+    }
+
+    return 1;
 }
 
 /* "BED" file reader, which actually reads two different formats.
@@ -590,7 +682,8 @@ void *bed_hash_regions(void *reg_hash, char **regs, int first, int last, int *op
  * @return           The regions list as a hts_reglist_t
  */
 
-hts_reglist_t *bed_reglist(void *reg_hash, int filter, int *n_reg) {
+static hts_reglist_t *bed_reglist_core(void *reg_hash, int filter, int *n_reg,
+                                       int merge) {
 
     reghash_t *h;
     bed_reglist_t *p;
@@ -629,18 +722,35 @@ hts_reglist_t *bed_reglist(void *reg_hash, int filter, int *n_reg) {
             hts_reglist_free(reglist, count);
             return NULL;
         }
-        reglist[count].count = p->n;
+        reglist[count].count = 0;
         reglist[count].max_end = 0;
 
         for (j = 0; j < p->n; j++) {
-            reglist[count].intervals[j].beg = p->a[j].beg;
-            reglist[count].intervals[j].end = p->a[j].end;
+            hts_pair_pos_t *dst;
 
-            if (reglist[count].intervals[j].end > reglist[count].max_end)
-                reglist[count].max_end = reglist[count].intervals[j].end;
+            if (merge && reglist[count].count > 0) {
+                dst = &reglist[count].intervals[reglist[count].count - 1];
+                if (dst->end >= p->a[j].beg) {
+                    if (dst->end < p->a[j].end)
+                        dst->end = p->a[j].end;
+                    if (dst->end > reglist[count].max_end)
+                        reglist[count].max_end = dst->end;
+                    continue;
+                }
+            }
+
+            dst = &reglist[count].intervals[reglist[count].count++];
+            dst->beg = p->a[j].beg;
+            dst->end = p->a[j].end;
+            if (dst->end > reglist[count].max_end)
+                reglist[count].max_end = dst->end;
         }
         count++;
     }
 
     return reglist;
+}
+
+hts_reglist_t *bed_reglist(void *reg_hash, int filter, int *n_reg) {
+    return bed_reglist_core(reg_hash, filter, n_reg, 0);
 }

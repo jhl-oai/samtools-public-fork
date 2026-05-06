@@ -42,6 +42,7 @@ DEALINGS IN THE SOFTWARE.  */
 #include "htslib/sam.h"
 #include "samtools.h"
 #include "bedidx.h"
+#include "region_plan.h"
 #include "sam_opts.h"
 #include "htslib/khash.h"
 
@@ -515,14 +516,14 @@ static int fastdepth_core(depth_opt *opt, uint32_t nfiles, char **fn,
     dh.hist = NULL;
     dh.last_ref = -99;
     dh.end_pos = NULL;
-    dh.last_output = itr && itr[0] ? itr[0]->beg : 0;
+    dh.last_output = itr && itr[0] && !itr[0]->multi ? itr[0]->beg : 0;
     ks_initialize(&dh.ks);
 
     // Clip results to region if specified
     dh.beg = -1;
     dh.end = -1;
     dh.tid = 0;
-    if (itr && itr[0]) {
+    if (itr && itr[0] && !itr[0]->multi) {
         dh.tid = itr[0]->tid;
         dh.beg = itr[0]->beg;
         dh.end = itr[0]->end;
@@ -698,6 +699,71 @@ static int fastdepth_core(depth_opt *opt, uint32_t nfiles, char **fn,
     return ret;
 }
 
+static void destroy_depth_iterators(hts_itr_t **itr, int nfiles)
+{
+    int i;
+
+    if (!itr)
+        return;
+    for (i = 0; i < nfiles; i++) {
+        if (itr[i]) {
+            hts_itr_destroy(itr[i]);
+            itr[i] = NULL;
+        }
+    }
+}
+
+static int depth_name2id(void *hdr, const char *ref)
+{
+    return sam_hdr_name2tid((sam_hdr_t *)hdr, ref);
+}
+
+static int depth_try_bed_indexed_iterators(depth_opt *opt, int nfiles,
+                                           char **fn, char **fnidx,
+                                           samFile **fp, sam_hdr_t **header,
+                                           hts_itr_t **itr)
+{
+    samtools_region_plan_t region_plan;
+    int i;
+
+    if (!opt->bed || opt->reg || opt->all_pos || !itr ||
+        bed_is_empty(opt->bed) || bed_has_special_ref_names(opt->bed))
+        return 0;
+
+    samtools_region_plan_init(&region_plan, opt->bed, ALL,
+                              REGION_PLAN_MERGE_QUERY |
+                              REGION_PLAN_EXACT_BED_FILTER);
+
+    for (i = 0; i < nfiles; i++) {
+        hts_idx_t *idx = NULL;
+        hts_reglist_t *reglist = NULL;
+        int regcount = 0;
+
+        if (!bed_refs_all_known(opt->bed, depth_name2id, header[i]))
+            goto fallback;
+        idx = fnidx
+            ? sam_index_load2(fp[i], fn[i], fnidx[i])
+            : sam_index_load3(fp[i], fn[i], NULL, HTS_IDX_SILENT_FAIL);
+        if (!idx)
+            goto fallback;
+        if (samtools_region_plan_build_reglist(&region_plan, &reglist,
+                                               &regcount) < 0) {
+            hts_idx_destroy(idx);
+            goto fallback;
+        }
+        itr[i] = sam_itr_regions(idx, header[i], reglist, regcount);
+        hts_idx_destroy(idx);
+        if (!itr[i])
+            goto fallback;
+    }
+
+    return 1;
+
+fallback:
+    destroy_depth_iterators(itr, nfiles);
+    return 0;
+}
+
 static void usage_exit(FILE *fp, int exit_status)
 {
     fprintf(fp, "Usage: samtools depth [options] in.bam [in.bam ...]\n");
@@ -736,6 +802,7 @@ int main_depth(int argc, char *argv[])
     sam_hdr_t **header;
     int c, has_index_file = 0;
     char *file_list = NULL, **fn = NULL;
+    char **input_fns = NULL, **index_fns = NULL;
     char *out_file = NULL;
     depth_opt opt = {
         .flag = BAM_FUNMAP | BAM_FSECONDARY | BAM_FDUP | BAM_FQCFAIL,
@@ -903,12 +970,14 @@ int main_depth(int argc, char *argv[])
     }
 
     if (has_index_file) {
-        if (nfiles%1) {
+        if (nfiles%2) {
             print_error("depth", "-X needs one index specified per bam file");
             return 1;
         }
         nfiles /= 2;
     }
+    input_fns = &argv[optind];
+    index_fns = has_index_file ? &argv[optind + nfiles] : NULL;
     fp = malloc(nfiles * sizeof(*fp));
     header = malloc(nfiles * sizeof(*header));
     if (!fp || !header) {
@@ -917,17 +986,17 @@ int main_depth(int argc, char *argv[])
     }
 
     hts_itr_t **itr = NULL;
-    if (opt.reg) {
+    if (opt.reg || opt.bed) {
         itr = calloc(nfiles, sizeof(*itr));
         if (!itr)
             return 1;
     }
 
     for (i = 0; i < nfiles; i++, optind++) {
-        fp[i] = sam_open_format(argv[optind], "r", &ga.in);
+        fp[i] = sam_open_format(input_fns[i], "r", &ga.in);
         if (fp[i] == NULL) {
             print_error_errno("depth",
-                              "Cannot open input file \"%s\"", argv[optind]);
+                              "Cannot open input file \"%s\"", input_fns[i]);
             return 1;
         }
 
@@ -954,17 +1023,17 @@ int main_depth(int argc, char *argv[])
         header[i] = sam_hdr_read(fp[i]);
         if (header == NULL) {
             fprintf(stderr, "Failed to read header for \"%s\"\n",
-                    argv[optind]);
+                    input_fns[i]);
             return 1;
         }
 
         if (opt.reg) {
             hts_idx_t *idx = has_index_file
-                ? sam_index_load2(fp[i], argv[optind], argv[optind+nfiles])
-                : sam_index_load(fp[i], argv[optind]);
+                ? sam_index_load2(fp[i], input_fns[i], index_fns[i])
+                : sam_index_load(fp[i], input_fns[i]);
             if (!idx) {
                 print_error("depth", "cannot load index for \"%s\"",
-                            argv[optind]);
+                            input_fns[i]);
                 return 1;
             }
             if (!(itr[i] = sam_itr_querys(idx, header[i], opt.reg))) {
@@ -975,15 +1044,18 @@ int main_depth(int argc, char *argv[])
         }
     }
 
-    int ret = fastdepth_core(&opt, nfiles, &argv[argc-nfiles], fp, itr, header)
+    if (!opt.reg && opt.bed)
+        depth_try_bed_indexed_iterators(&opt, nfiles, input_fns, index_fns,
+                                        fp, header, itr);
+
+    int ret = fastdepth_core(&opt, nfiles, input_fns, fp, itr, header)
         ? 1 : 0;
 
     for (i = 0; i < nfiles; i++) {
         sam_hdr_destroy(header[i]);
         sam_close(fp[i]);
-        if (itr && itr[i])
-            hts_itr_destroy(itr[i]);
     }
+    destroy_depth_iterators(itr, nfiles);
     free(header);
     free(fp);
     free(itr);
